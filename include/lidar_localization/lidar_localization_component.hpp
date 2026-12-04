@@ -562,7 +562,10 @@ public:
   Eigen::Matrix4f refineSeedWithNdtInitializer(
     const pcl::PointCloud<pcl::PointXYZI>::Ptr & source_cloud,
     const Eigen::Matrix4f & init_guess);
-  bool setInputTargetForPose(const Eigen::Matrix4f & center_pose_matrix);
+  bool setInputTargetForPose(
+    const Eigen::Matrix4f & center_pose_matrix,
+    lidar_localization::CallbackStateCoordinator::StateLock & state_lock,
+    std::uint64_t seed_generation);
   void warmUpRegistrationTarget(const pcl::PointCloud<pcl::PointXYZI>::Ptr & target);
   lidar_localization::AlignmentAttempt runAlignmentAttempt(
     const Eigen::Matrix4f & attempt_init_guess,

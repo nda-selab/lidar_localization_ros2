@@ -3,6 +3,9 @@
 #include <atomic>
 #include <cassert>
 #include <condition_variable>
+#include <chrono>
+#include <future>
+#include <stdexcept>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -116,10 +119,89 @@ void test_shutdown_waits_for_registration_without_lock_order_deadlock()
   assert(backend_destroyed);
 }
 
+void test_target_rebuild_allows_timer_and_reset()
+{
+  lidar_localization::CallbackStateCoordinator coordinator;
+  std::promise<void> rebuilding;
+  std::promise<void> finish;
+  auto finish_future = finish.get_future();
+  bool generation_matches = true;
+  std::thread scan([&]() {
+    auto state = coordinator.lockState();
+    const auto generation = coordinator.initialPoseGeneration();
+    coordinator.runRegistrationWork(state, [&]() {
+      rebuilding.set_value();
+      finish_future.wait();  // Simulates a slow NDT setInputTarget.
+    });
+    assert(state.owns_lock());
+    generation_matches = coordinator.initialPoseGenerationMatches(generation);
+  });
+  rebuilding.get_future().wait();
+  auto timer_and_reset = std::async(std::launch::async, [&]() {
+    auto state = coordinator.lockState();
+    coordinator.advanceInitialPoseGeneration();
+  });
+  const bool responsive = timer_and_reset.wait_for(std::chrono::seconds(2)) ==
+    std::future_status::ready;
+  finish.set_value();
+  scan.join();
+  timer_and_reset.get();
+  assert(responsive);
+  assert(!generation_matches);
+}
+
+void test_work_exception_restores_state_lock()
+{
+  lidar_localization::CallbackStateCoordinator coordinator;
+  auto state = coordinator.lockState();
+  bool caught = false;
+  try {
+    coordinator.runRegistrationWork(state, []() {throw std::runtime_error("backend");});
+  } catch (const std::runtime_error &) {
+    caught = true;
+  }
+  assert(caught && state.owns_lock());
+  auto execution = coordinator.lockRegistrationExecution();
+}
+
+void test_work_handoff_allows_shutdown_to_finish()
+{
+  lidar_localization::CallbackStateCoordinator coordinator;
+  std::promise<void> working;
+  std::promise<void> finish;
+  auto finish_future = finish.get_future();
+  std::promise<void> shutdown_has_state;
+  bool backend_destroyed = false;
+  std::thread scan([&]() {
+    auto state = coordinator.lockState();
+    coordinator.runRegistrationWork(state, [&]() {
+      working.set_value();
+      finish_future.wait();
+      assert(!backend_destroyed);
+    });
+    assert(state.owns_lock());
+  });
+  working.get_future().wait();
+  std::thread shutdown([&]() {
+    auto state = coordinator.lockState();
+    shutdown_has_state.set_value();
+    auto execution = coordinator.lockRegistrationExecution();
+    backend_destroyed = true;
+  });
+  shutdown_has_state.get_future().wait();
+  finish.set_value();
+  scan.join();
+  shutdown.join();
+  assert(backend_destroyed);
+}
+
 }  // namespace
 
 int main()
 {
+  test_target_rebuild_allows_timer_and_reset();
+  test_work_exception_restores_state_lock();
+  test_work_handoff_allows_shutdown_to_finish();
   test_recursive_lifecycle_entry();
   test_reset_invalidates_alignment_commit();
   test_parallel_state_updates_are_serialized();

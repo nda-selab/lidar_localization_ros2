@@ -28,6 +28,25 @@ public:
     return RegistrationExecutionLock(registration_execution_mutex_);
   }
 
+  // Caller holds state. Protect backend lifetime before releasing state;
+  // release execution before reacquiring state (shutdown uses state -> execution).
+  // Work must only access captured inputs and execution-protected backend data.
+  template<typename Work>
+  void runRegistrationWork(StateLock & state_lock, Work && work)
+  {
+    auto execution_lock = lockRegistrationExecution();
+    state_lock.unlock();
+    try {
+      work();
+    } catch (...) {
+      execution_lock.unlock();
+      state_lock.lock();
+      throw;
+    }
+    execution_lock.unlock();
+    state_lock.lock();
+  }
+
   std::uint64_t initialPoseGeneration() const
   {
     return initial_pose_generation_.load(std::memory_order_acquire);

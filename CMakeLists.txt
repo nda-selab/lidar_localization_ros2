@@ -604,6 +604,12 @@ if(BUILD_TESTING)
   add_test(NAME initial_pose_bridge_reset COMMAND test_initial_pose_bridge_reset)
   set_tests_properties(initial_pose_bridge_reset PROPERTIES TIMEOUT 30)
 
+  add_executable(test_local_map_target_concurrency test/test_local_map_target_concurrency.cpp)
+  target_link_libraries(test_local_map_target_concurrency
+    lidar_localization_component ${PCL_LIBRARIES} ${rclcpp_lifecycle_LIBRARIES} Threads::Threads)
+  add_test(NAME local_map_target_concurrency COMMAND test_local_map_target_concurrency)
+  set_tests_properties(local_map_target_concurrency PROPERTIES TIMEOUT 30)
+
   add_executable(test_localization_followup_integration test/test_localization_followup_integration.cpp)
   target_link_libraries(test_localization_followup_integration
     lidar_localization_component ${PCL_LIBRARIES} ${rclcpp_lifecycle_LIBRARIES})
@@ -656,6 +662,7 @@ if(BUILD_TESTING)
     NAME callback_state_coordinator
     COMMAND test_callback_state_coordinator
   )
+  set_tests_properties(callback_state_coordinator PROPERTIES TIMEOUT 30)
 
   add_executable(test_soft_odom_correction_gate test/test_soft_odom_correction_gate.cpp)
   target_include_directories(test_soft_odom_correction_gate PRIVATE include)

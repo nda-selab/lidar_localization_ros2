@@ -267,7 +267,10 @@ void PCLLocalization::warmUpRegistrationTarget(
     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 }
 
-bool PCLLocalization::setInputTargetForPose(const Eigen::Matrix4f & center_pose_matrix)
+bool PCLLocalization::setInputTargetForPose(
+  const Eigen::Matrix4f & center_pose_matrix,
+  lidar_localization::CallbackStateCoordinator::StateLock & state_lock,
+  std::uint64_t seed_generation)
 {
   if (!use_local_map_crop_ || !full_map_cloud_ptr_) {
     return true;
@@ -346,50 +349,66 @@ bool PCLLocalization::setInputTargetForPose(const Eigen::Matrix4f & center_pose_
     return true;
   }
 
-  pcl::PointCloud<pcl::PointXYZI>::Ptr local_map =
-    lidar_localization::cropLocalMapByRadius(
-      *full_map_cloud_ptr_,
-      crop_request.center_x,
-      crop_request.center_y,
-      crop_request.radius_m);
-  const auto crop_size_validation =
-    lidar_localization::validateLocalMapCropSize(
-      local_map->size(), crop_request.min_points);
-  if (!crop_size_validation.target_ready) {
-    handle_crop_failure(crop_size_validation.failure);
-    RCLCPP_WARN(
-      get_logger(),
-      "Local map crop too small (%zu points, min %zu) around (%.3f, %.3f) with radius %.1fm.",
-      local_map->size(),
-      local_map_min_points_,
-      static_cast<double>(cx),
-      static_cast<double>(cy),
-      local_map_radius_);
+  // Snapshot inputs while holding state. Cropping scans the entire prior map;
+  // NDT setInputTarget synchronously rebuilds its voxel/search structure.
+  const auto full_map = full_map_cloud_ptr_;
+  const bool filter_target = lidar_localization::usesFilteredTarget(registration_method_);
+  const auto leaf_size = voxel_grid_filter_.getLeafSize();
+  auto * const backend = registration_;
+  const auto keep_alive_count = registration_target_cloud_keep_alive_count_;
+  pcl::PointCloud<pcl::PointXYZI>::Ptr target;
+  std::size_t crop_points = 0;
+  bool target_ready = false;
+  // A reset or exception must never leave cache metadata describing the old backend target.
+  local_map_target_cached_ = false;
+  const auto target_start = std::chrono::steady_clock::now();
+  callback_state_coordinator_.runRegistrationWork(state_lock, [&]() {
+    if (shutting_down_.load(std::memory_order_acquire)) {return;}
+    auto local_map = lidar_localization::cropLocalMapByRadius(
+      *full_map, crop_request.center_x, crop_request.center_y, crop_request.radius_m);
+    crop_points = local_map->size();
+    if (!lidar_localization::validateLocalMapCropSize(
+        crop_points, crop_request.min_points).target_ready)
+    {
+      return;
+    }
+    pcl::PointCloud<pcl::PointXYZI>::Ptr filtered(new pcl::PointCloud<pcl::PointXYZI>());
+    if (filter_target) {
+      pcl::VoxelGrid<pcl::PointXYZI> filter;
+      filter.setLeafSize(leaf_size[0], leaf_size[1], leaf_size[2]);
+      filter.setInputCloud(local_map);
+      filter.filter(*filtered);
+    }
+    const auto selection = lidar_localization::chooseTargetAfterLocalMapCrop(
+      crop_points, filtered->size(), crop_request.min_points, filter_target);
+    target = selection.target_cloud ==
+      lidar_localization::LocalMapTargetCloud::kFilteredLocalMap ? filtered : local_map;
+    if (shutting_down_.load(std::memory_order_acquire)) {return;}
+    backend->setInputTarget(target);
+    // Protected by execution as well as the mutually-exclusive scan group;
+    // cleanup holds execution before releasing these clouds.
+    lidar_localization::keepRegistrationCloudAlive(
+      recent_target_clouds_, target, keep_alive_count);
+    target_ready = true;
+  });
+  const double target_elapsed = std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - target_start).count();
+  if (shutting_down_.load(std::memory_order_acquire) ||
+    !callback_state_coordinator_.initialPoseGenerationMatches(seed_generation))
+  {
     return false;
   }
-
-  const bool filter_target = lidar_localization::usesFilteredTarget(registration_method_);
-  pcl::PointCloud<pcl::PointXYZI>::Ptr filtered_local_map(
-    new pcl::PointCloud<pcl::PointXYZI>());
-  if (filter_target) {
-    voxel_grid_filter_.setInputCloud(local_map);
-    voxel_grid_filter_.filter(*filtered_local_map);
-  }
-  const auto target_selection = lidar_localization::chooseTargetAfterLocalMapCrop(
-    local_map->size(),
-    filtered_local_map->size(),
-    crop_request.min_points,
-    filter_target);
-  if (target_selection.target_cloud ==
-    lidar_localization::LocalMapTargetCloud::kFilteredLocalMap)
-  {
-    registration_->setInputTarget(filtered_local_map);
-    lidar_localization::keepRegistrationCloudAlive(
-      recent_target_clouds_, filtered_local_map, registration_target_cloud_keep_alive_count_);
-  } else {
-    registration_->setInputTarget(local_map);
-    lidar_localization::keepRegistrationCloudAlive(
-      recent_target_clouds_, local_map, registration_target_cloud_keep_alive_count_);
+  RCLCPP_INFO(
+    get_logger(), "Local map target update: %.3f s, %zu points, center (%.2f, %.2f)",
+    target_elapsed, crop_points, static_cast<double>(cx), static_cast<double>(cy));
+  if (!target_ready) {
+    const auto validation = lidar_localization::validateLocalMapCropSize(
+      crop_points, crop_request.min_points);
+    handle_crop_failure(validation.failure);
+    RCLCPP_WARN(
+      get_logger(), "Local map crop too small (%zu points, min %zu)",
+      crop_points, crop_request.min_points);
+    return false;
   }
   local_map_target_cached_ = true;
   local_map_target_center_x_ = cx;
@@ -410,46 +429,43 @@ lidar_localization::AlignmentAttempt PCLLocalization::runAlignmentAttempt(
 {
   lidar_localization::AlignmentAttempt attempt;
   attempt.init_guess = attempt_init_guess;
-  if (!setInputTargetForPose(crop_center_pose_matrix)) {
+  if (!setInputTargetForPose(crop_center_pose_matrix, state_lock, seed_generation)) {
     return attempt;
   }
   attempt.target_ready = true;
 
   pcl::PointCloud<pcl::PointXYZI> output_cloud;
-  rclcpp::Clock system_clock;
-  const rclcpp::Time time_align_start = system_clock.now();
-  // Only the backend call runs outside the shared-state lock. All seed, crop,
-  // recovery, and pose fields remain protected, while /initialpose can acquire
-  // the lock and reset state during this expensive operation.
-  state_lock.unlock();
-  try {
-    auto registration_execution_lock =
-      callback_state_coordinator_.lockRegistrationExecution();
-    registration_->align(output_cloud, attempt_init_guess);
-  } catch (...) {
-    state_lock.lock();
-    throw;
-  }
-  state_lock.lock();
-  const rclcpp::Time time_align_end = system_clock.now();
-  attempt.alignment_time_sec = time_align_end.seconds() - time_align_start.seconds();
+  auto * const backend = registration_;
+  const auto ndt = ndt_omp_registration_;
+  const bool evaluate_localizability = enable_registration_localizability_diagnostics_;
+  callback_state_coordinator_.runRegistrationWork(state_lock, [&]() {
+    if (shutting_down_.load(std::memory_order_acquire)) {return;}
+    const auto align_start = std::chrono::steady_clock::now();
+    // Retry callers may pass last_accepted_pose_matrix_ by reference. Use the
+    // snapshot so /initialpose cannot mutate the guess while the backend reads it.
+    backend->align(output_cloud, attempt.init_guess);
+    attempt.alignment_time_sec = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - align_start).count();
+    attempt.has_converged = backend->hasConverged();
+    // Fitness searches the target for every source point and may be expensive too.
+    attempt.fitness_score = backend->getFitnessScore();
+    if (evaluate_localizability && ndt) {
+      Eigen::Matrix<double, 6, 6> hessian;
+      std::size_t correspondence_count = 0;
+      ndt->evaluateFinalScoreHessian(hessian, correspondence_count);
+      attempt.registration_localizability =
+        lidar_localization::analyzeRegistrationHessian(hessian, correspondence_count);
+    }
+    if (attempt.has_converged) {
+      attempt.final_transformation = backend->getFinalTransformation();
+    }
+  });
   if (
     shutting_down_.load(std::memory_order_acquire) ||
     !callback_state_coordinator_.initialPoseGenerationMatches(seed_generation))
   {
     attempt.target_ready = false;
     return attempt;
-  }
-  attempt.has_converged = registration_->hasConverged();
-  attempt.fitness_score = registration_->getFitnessScore();
-
-  if (enable_registration_localizability_diagnostics_ && ndt_omp_registration_) {
-    Eigen::Matrix<double, 6, 6> hessian;
-    std::size_t correspondence_count = 0;
-    ndt_omp_registration_->evaluateFinalScoreHessian(
-      hessian, correspondence_count);
-    attempt.registration_localizability =
-      lidar_localization::analyzeRegistrationHessian(hessian, correspondence_count);
   }
 
   const auto seed_metrics = lidar_localization::computeAlignmentSeedMetrics(
@@ -463,7 +479,6 @@ lidar_localization::AlignmentAttempt PCLLocalization::runAlignmentAttempt(
   attempt.accepted_gap_sec = seed_metrics.accepted_gap_sec;
 
   if (attempt.has_converged) {
-    attempt.final_transformation = registration_->getFinalTransformation();
     const auto correction_metrics =
       lidar_localization::computeAlignmentCorrectionMetrics(
       attempt_init_guess,
@@ -485,7 +500,9 @@ lidar_localization::AlignmentPipelineResult PCLLocalization::runAlignmentPipelin
 {
   const lidar_localization::AlignmentAttempt primary_attempt =
     runAlignmentAttempt(init_guess, init_guess, scan_stamp_sec, state_lock, seed_generation);
-  if (!callback_state_coordinator_.initialPoseGenerationMatches(seed_generation)) {
+  if (shutting_down_.load(std::memory_order_acquire) ||
+    !callback_state_coordinator_.initialPoseGenerationMatches(seed_generation))
+  {
     lidar_localization::AlignmentPipelineResult interrupted_result;
     interrupted_result.selected_attempt = primary_attempt;
     return interrupted_result;
